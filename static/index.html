@@ -1,0 +1,26 @@
+<!doctype html>
+<html lang="en-GB">
+<head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta name="color-scheme" content="light"><title>PanAgenda</title><link rel="stylesheet" href="/static/style.css"></head>
+<body>
+<header class="topbar">
+    <div class="brand"><span class="brandmark">P<span>·</span></span><div>PanAgenda <span class="version">v1.1.1</span></div></div>
+    <nav class="tabs" aria-label="Main views">
+        <button class="tab active" data-view="infos">Tree &amp; Infos</button>
+        <button class="tab" data-view="gantt">Tree &amp; Gantt</button>
+        <button class="tab" data-view="search">Search</button>
+        <button class="tab" data-view="week">Week schedule</button>
+    </nav>
+    <div class="topright"><button id="logout" hidden>Sign out</button></div>
+</header>
+<div class="menubar">
+    <div class="menu"><button class="menu-trigger">New <span>▾</span></button><div class="dropdown"><button data-action="new-target">Target</button><button data-action="new-project">Project</button><button data-action="new-work">Work</button><div class="separator"></div><button data-action="new-week">WeekSched item</button></div></div>
+    <div class="menu"><button class="menu-trigger">Views <span>▾</span></button><div class="dropdown"><button data-view="infos">Tree &amp; Infos</button><button data-view="gantt">Tree &amp; Gantt</button><button data-view="search">Search</button><button data-view="week">Week schedule</button></div></div>
+    <div class="menu"><button class="menu-trigger">Tools <span>▾</span></button><div class="dropdown"><button data-action="undo" id="undoMenu">Undo <small>Ctrl+Z</small></button><button data-action="sort">Sort…</button><button data-action="favorites">Search favorites manage…</button><button data-action="pdf">PDF Export</button><button data-action="trash">Trash…</button></div></div>
+    <button class="menu-trigger" data-action="options">Options</button>
+    <div class="menu push"><button class="menu-trigger">Help <span>▾</span></button><div class="dropdown right"><button data-action="about">About</button></div></div>
+</div>
+<main id="main" aria-live="polite"></main>
+<footer><div id="status">Connecting to PanAgenda…</div><label id="globalfilter"><input type="checkbox" id="inactive"> Show inactive</label><label id="finishedfilter"><input type="checkbox" id="finished"> Show finished</label><span class="footer-dot"></span><span>SQLite</span></footer>
+<div id="dialogs"></div><div id="context" class="context" hidden></div><div id="toast" role="status"></div>
+<script src="/static/app.js" defer></script>
+</body></html>

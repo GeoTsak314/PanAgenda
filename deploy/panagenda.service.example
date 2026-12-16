@@ -1,0 +1,21 @@
+# Example systemd unit; edit paths and User/Group before installing.
+# Run --set-password using the service account before enabling this service.
+[Unit]
+Description=PanAgenda v1.1.1 (by G. Tsakalos)
+After=network.target
+
+[Service]
+Type=simple
+User=panagenda
+Group=panagenda
+WorkingDirectory=/opt/panagenda
+ExecStart=/opt/panagenda/.venv/bin/python /opt/panagenda/panagenda.py --host 127.0.0.1 --port 8008
+Environment=PANAGENDA_SECURE_COOKIE=1
+Restart=on-failure
+RestartSec=3
+UMask=0077
+NoNewPrivileges=true
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target
