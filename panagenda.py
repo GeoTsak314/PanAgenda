@@ -1,4 +1,4 @@
-# PanAgenda v1.1.1 (by G. Tsakalos 2026)
+# PanAgenda v3.2 (by G. Tsakalos 2026)
 
 import argparse, getpass, io, os, sqlite3, secrets, time
 from pathlib import Path
@@ -74,6 +74,9 @@ def create_app(config_path=None):
     @app.post("/api/dependency/remove")
     def remove():
         d=data();store.remove_edge(d.get("predecessor"),d.get("successor"));return jsonify(ok=True)
+    @app.post("/api/relative/remove")
+    def remove_relative():
+        d=data();store.remove_relative(d.get("a"),d.get("b"));return jsonify(ok=True)
     @app.get("/api/trash")
     def trash():return jsonify(store.trash())
     @app.post("/api/trash/<int:i>/restore")
@@ -100,12 +103,35 @@ def create_app(config_path=None):
     def favorite_delete(i):store.favorite_delete(i);return jsonify(ok=True)
     @app.put("/api/settings")
     def settings():return jsonify(store.settings(data()))
+    @app.get("/api/calprint")
+    def calprint():
+        from calprint import calendar_data
+        return jsonify(calendar_data(request.args.get("from"),request.args.get("to")))
     @app.post("/api/pdf")
     def pdf():
-        d=data(); output=make_pdf(store.state(),d)
+        d=data()
+        if d.get("view")=="calprint":
+            from calprint import calendar_pdf
+            output=calendar_pdf(d.get("from"),d.get("to"))
+        else:output=make_pdf(store.state(),d)
         return send_file(output,mimetype="application/pdf",download_name=f"PanAgenda_{d.get('view','infos')}.pdf",as_attachment=True)
     return app
 
+
+
+def gantt_dates(n):
+    """Same planned-bar selection as the browser's ganttDates()."""
+    def date_range(st,en):
+        return (st or en or "",en or st or "")
+    official=bool(n.get("initiate") or n.get("deadline"))
+    if official:
+        primary=date_range(n.get("initiate"),n.get("deadline"))
+    else:
+        primary=date_range(n.get("effective_start") or n.get("initiate") or n.get("actual_start"),
+                           n.get("effective_end") or n.get("deadline") or n.get("actual_end"))
+    actual=date_range(n.get("actual_start"),n.get("actual_end"))
+    reference=actual if official and actual[0] and actual!=primary else None
+    return primary,reference
 
 
 def make_pdf(s,d):
@@ -132,6 +158,7 @@ def make_pdf(s,d):
         while p in idx:
             titles.insert(0,idx[p]["title"]);p=idx[p]["parent_id"]
         return " → ".join(titles) or "—"
+    def display_date(value):return date.fromisoformat(value).strftime("%d/%m/%Y") if value else "—"
     def clean(text):return escape(str("—" if text is None or text=="" else text)).replace("\n","<br/>")
     def trunc(text,max_width,size=9):
         x=str("—" if text is None or text=="" else text).replace("\n"," ")
@@ -146,8 +173,8 @@ def make_pdf(s,d):
         group=nodes or [None]
         for off in range(0,len(group),24):
             c.setFont(font,17);c.setFillColor(navy);c.drawString(30,h-40,"PanAgenda  •  Gantt")
-            c.setFont(font,9);c.drawString(30,h-60,f"{start}  —  {end}    |    page {off//24+1}")
-            c.drawRightString(w-30,h-60,"Solid: effective dates   /   Outline: official dates")
+            c.setFont(font,9);c.drawString(30,h-60,f"{display_date(start)}  —  {display_date(end)}    |    page {off//24+1}")
+            c.drawRightString(w-30,h-60,"Solid: official if set, otherwise actual   /   Outline: child-derived actual")
             top=h-93
             ticks=min(7,days)
             for k in range(ticks+1):
@@ -155,8 +182,9 @@ def make_pdf(s,d):
                 c.setStrokeColor(gray);c.line(x,top,x,top-24*18)
                 if k<ticks:
                     label=a+timedelta(days=int(frac*days))
-                    c.setFont(font,8);c.setFillColor(navy);c.drawString(x+2,top+7,label.strftime("%d %b %Y"))
+                    c.setFont(font,8);c.setFillColor(navy);c.drawString(x+2,top+7,label.strftime("%d/%m/%Y"))
             if not nodes:c.drawString(30,top-24,"No matching nodes.")
+            barcoords={}
             for j,n in enumerate(group[off:off+24]):
                 if n is None:continue
                 y=top-18*(j+1)
@@ -168,12 +196,46 @@ def make_pdf(s,d):
                 def drawbar(start,end,color,outline=False):
                     if not(start or end):return
                     st=date.fromisoformat(start or end);en=date.fromisoformat(end or start)
-                    if st>b or en<a:return
+                    if st>b or en<a or en<st:return
                     left=x0+max(0,(st-a).days)/days*span
                     right=x0+min(days,(en-a).days+1)/days*span
-                    c.setStrokeColor(color);c.setFillColor(color);c.roundRect(left,y+1,max(1,right-left),9 if not outline else 13,2,stroke=1,fill=0 if outline else 1)
-                if n["kind"]!="work":drawbar(n["initiate"],n["deadline"],HexColor("#889aa4"),True)
-                drawbar(n["effective_start"],n["effective_end"],{"target":navy,"project":HexColor("#3269ad"),"work":teal}[n["kind"]])
+                    # Keep precise endpoints on the printed date axis too.
+                    bar_width=right-left
+                    c.setStrokeColor(color);c.setFillColor(color);c.roundRect(left,y+1,bar_width,9 if not outline else 13,min(2,bar_width/2),stroke=1,fill=0 if outline else 1)
+                    if not outline:barcoords[n["id"]]=(left,right,y+5.5)
+                primary,reference=gantt_dates(n)
+                if reference:
+                    c.setDash(2,2)
+                    drawbar(*reference,HexColor("#889aa4"),True)
+                    c.setDash()
+                drawbar(*primary,{"master":navy,"project":HexColor("#3269ad")}[n["kind"]])
+            # Connect visible planning bars within each printed page.
+            c.setStrokeColor(HexColor("#526f83"));c.setFillColor(HexColor("#526f83"));c.setLineWidth(.8)
+            for edge in s["edges"]:
+                pred=barcoords.get(edge["predecessor"]);succ=barcoords.get(edge["successor"])
+                if not pred or not succ:continue
+                _,end,py=pred;start,_,sy=succ
+                # Match the browser's end-to-start routing at all chart scales.
+                direction=1 if sy>py else -1
+                if start>end:
+                    mid=(end+start)/2;points=[(end,py),(mid,py),(mid,sy),(start,sy)]
+                else:
+                    out=min(x1,end+6);entry=max(x0,start-6);gap=py+direction*9
+                    points=[(end,py),(out,py),(out,gap),(entry,gap),(entry,sy),(start,sy)]
+                points=[point for i,point in enumerate(points) if i==0 or point!=points[i-1]]
+                path=c.beginPath();path.moveTo(*points[0])
+                for point in points[1:]:path.lineTo(*point)
+                c.drawPath(path)
+                # Scale the arrowhead to the final segment so narrow positive
+                # gaps never produce an arrowhead that doubles back over the elbow.
+                ex,ey=points[-1];px,py=points[-2]
+                dx,dy=ex-px,ey-py;length=(dx*dx+dy*dy)**.5
+                if length:
+                    dx/=length;dy/=length
+                    head=min(4,length);half=min(2,max(.65,head/2))
+                    arrow=c.beginPath();arrow.moveTo(ex,ey);arrow.lineTo(ex-head*dx+half*dy,ey-head*dy-half*dx);arrow.lineTo(ex-head*dx-half*dy,ey-head*dy+half*dx);arrow.close()
+                    c.drawPath(arrow,stroke=0,fill=1)
+            c.setLineWidth(1)
             c.showPage()
         c.save()
     else:
@@ -191,15 +253,24 @@ def make_pdf(s,d):
             days=["Monday","Tuesday","Wednesday","Thursday","Friday","Saturday","Sunday"]
             story.append(table(["Period"]+days,[[name]+["\n".join(f"{w['start']}–{w['end']} {w['title']}" for w in s["week"] if w["weekday"]==k and w["start"]<end and w["end"]>start) for k in range(7)] for name,start,end in [("Morning","07:00","14:00"),("Noon","14:00","17:00"),("Afternoon","17:00","20:00"),("Night","20:00","24:00")]], [72]+[101]*7))
         elif view=="search":
-            story.append(table(["Name","Parent","Priority","Status"],[[n["title"],parent(n),n["priority"],n["status"]] for n in nodes],[275,270,65,170]))
+            if d.get("search_mode")=="tree" and d.get("search_kind")!="project":
+                def tree_title(n):
+                    if d.get("search_kind"):return n["title"]
+                    depth=0;p=n["parent_id"]
+                    while p in idx:depth+=1;p=idx[p]["parent_id"]
+                    return ("\u00a0"*min(depth,20)*3+"↳ " if depth else "")+n["title"]
+                story.append(table(["Name","Priority","Status"],[[tree_title(n),n["priority"],n["status"]] for n in nodes],[480,90,210]))
+            else:
+                story.append(table(["Name","Parent","Priority","Status"],[[n["title"],parent(n),n["priority"],n["status"]] for n in nodes],[275,270,65,170]))
         else:
             for n in nodes:
-                story.extend([para(f"{n['kind'].title()}  •  {n['title']}",heading),Spacer(1,4),table(["Parent","Priority","Status","Official / work dates","Effective dates"],[[parent(n),n["priority"],n["status"],f"{n['initiate'] or '—'} → {n['deadline'] or '—'}",f"{n['effective_start'] or '—'} → {n['effective_end'] or '—'}"]],[200,55,150,187,188]),Spacer(1,5)])
+                story.extend([para(f"{'Master project' if n['kind']=='master' else 'Project'}  •  {n['title']}",heading),Spacer(1,4),table(["Parent","Priority","Status","Official dates","Actual dates"],[[parent(n),n["priority"],n["status"],f"{display_date(n['initiate'])} → {display_date(n['deadline'])}",f"{display_date(n['actual_start'])} → {display_date(n['actual_end'])}"]],[200,55,150,187,188]),Spacer(1,5)])
                 preds=[idx[e["predecessor"]]["title"] for e in s["edges"] if e["successor"]==n["id"] and e["predecessor"] in idx]
                 succs=[idx[e["successor"]]["title"] for e in s["edges"] if e["predecessor"]==n["id"] and e["successor"] in idx]
-                story.append(para("Active: "+("Yes" if n["active"] else "No")+(" | Finished: "+("Yes ("+str(n["finished_at"] or "date unknown")+")" if n["finished"] else "No") if n["kind"]!="target" else "")+(" | Chance: "+(n["chance"] or "None") if n["kind"]=="work" else "")))
-                story.append(para("Predecessors: "+(", ".join(preds) or "None")))
-                story.append(para("Successors: "+(", ".join(succs) or "None")))
+                if n["kind"]!="master":
+                    story.append(para("Active: "+("Yes" if n["active"] else "No")+" | Finished: "+("Yes ("+(display_date(n["finished_at"]) if n["finished_at"] else "date unknown")+")" if n["finished"] else "No")+(" | Chance: "+(n["chance"] or "None") if n["kind"]=="project" else "")))
+                    story.append(para("Predecessors: "+(", ".join(preds) or "None")))
+                    story.append(para("Successors: "+(", ".join(succs) or "None")))
                 if n["notes"]:story.extend([para("Notes: "+n["notes"]),Spacer(1,6)])
                 story.append(Spacer(1,12))
         if view!="week" and not nodes:story.append(para("No matching nodes."))
@@ -209,14 +280,15 @@ def make_pdf(s,d):
 
 
 if __name__=="__main__":
-    p=argparse.ArgumentParser(description="PanAgenda personal life targets & projects organizer")
+    p=argparse.ArgumentParser(description="PanAgenda master projects & nested projects organizer")
     p.add_argument("--host",default="127.0.0.1")
     p.add_argument("--port",type=int,default=8008)
     p.add_argument("--open-browser",action="store_true",help="Open a local browser after launch")
     p.add_argument("--set-password",action="store_true",help="Set/change local login password and exit")
     p.add_argument("--config",type=Path,default=BASE/"panagenda_config.json")
     args=p.parse_args()
-    app=create_app(args.config)
+    try: app=create_app(args.config)
+    except Invalid as exc: p.error(str(exc))
     if args.set_password:
         a=getpass.getpass("New password (at least 10 characters): ");b=getpass.getpass("Repeat password: ")
         if len(a)<10 or a!=b:p.error("Passwords must match and have at least 10 characters.")

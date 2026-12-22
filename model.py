@@ -1,4 +1,4 @@
-# PanAgenda v1.1.1 (by G. Tsakalos 2026)
+# PanAgenda v3.2 (by G. Tsakalos 2026)
 # Persistent model & invariants
 
 import json, sqlite3, re
@@ -11,20 +11,28 @@ from uuid import uuid4
 
 
 
-VERSION = "1.1.1"
+VERSION = "3.2"
+SCHEMA_VERSION = 5
 BASE = Path(__file__).resolve().parent
 DEFAULTS = {
-    "database": "panagenda.sqlite3", "statuses": ["Planning", "Waiting", "Ongoing", "Hold"],
-    "chances": ["chance1", "chance2"], "lists_version":2,
-    "sort": [{"key":"project_priority","asc":True},{"key":"work_priority","asc":True},{"key":"name","asc":True}],
-    "shortcuts":{"target":"Alt+Shift+T","project":"Alt+Shift+P","work":"Alt+Shift+W","search":"Alt+Shift+F","gantt":"Alt+Shift+G","week":"Alt+Shift+S"},
+    "database": "panagenda.sqlite3", "statuses": ["Planning", "Waiting/Hold", "Ongoing"],
+    "chances": ["v-area", "S out"],
+    "sort": [{"key":"priority","asc":True},{"key":"name","asc":True}],
+    "shortcuts":{"master":"Alt+Shift+T","project":"Alt+Shift+P","search":"Alt+Shift+F","gantt":"Alt+Shift+G","eagle":"Alt+Shift+E","week":"Alt+Shift+S"},
     "show_inactive":False, "show_finished":False, "password_hash":"","secret": ""
 }
-TYPES = ("target","project","work")
-SORT_KEYS = ("project_priority","work_priority","priority","name","parent","status","initiate","deadline","kind","active","finished","chance","finished_at")
+TYPES = ("master","project")
+SORT_KEYS = ("priority","name","parent","child_load","status","initiate","deadline","kind","active","finished","chance","finished_at")
+RELATIVE_SCHEMA = """
+CREATE TABLE IF NOT EXISTS relatives (
+ a INTEGER NOT NULL REFERENCES nodes(id), b INTEGER NOT NULL REFERENCES nodes(id),
+ PRIMARY KEY(a,b), CHECK(a<b)
+);
+CREATE INDEX IF NOT EXISTS idx_relative_b ON relatives(b);
+"""
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS nodes (
- id INTEGER PRIMARY KEY AUTOINCREMENT, kind TEXT NOT NULL CHECK(kind IN ('target','project','work')),
+ id INTEGER PRIMARY KEY AUTOINCREMENT, kind TEXT NOT NULL CHECK(kind IN ('master','project')),
  title TEXT NOT NULL, parent_id INTEGER REFERENCES nodes(id), initiate TEXT, deadline TEXT,
  priority INTEGER NOT NULL CHECK(priority BETWEEN 0 AND 3), status TEXT NOT NULL, chance TEXT NOT NULL DEFAULT '',
  notes TEXT NOT NULL DEFAULT '', active INTEGER NOT NULL DEFAULT 1 CHECK(active IN (0,1)),
@@ -52,11 +60,15 @@ CREATE TABLE IF NOT EXISTS undo_log (
 );
 CREATE INDEX IF NOT EXISTS idx_parent ON nodes(parent_id);
 CREATE INDEX IF NOT EXISTS idx_trash ON nodes(deleted_at);
+CREATE INDEX IF NOT EXISTS idx_finished ON nodes(finished,deleted_at);
 
-"""
+""" + RELATIVE_SCHEMA
 
 
 class Invalid(ValueError): pass
+
+def merged_status(value):
+    return "Waiting/Hold" if value in ("Waiting","Hold") else value
 
 def stamp(): return datetime.now(timezone.utc).isoformat(timespec="seconds")
 def rows(c, sql, params=()): return [dict(r) for r in c.execute(sql, params)]
@@ -91,15 +103,10 @@ class Store:
         self.cfg={**DEFAULTS}
         if self.config_path.exists():
             stored=json.loads(self.config_path.read_text(encoding="utf8"))
-            self.cfg.update(stored)
-            if stored.get("lists_version",1)<2:
-                # New selection lists; existing records are retained as-is.
-                backup=self.config_path.with_name(self.config_path.name+".v1.bak")
-                if not backup.exists():
-                    backup.write_bytes(self.config_path.read_bytes())
-                    try: backup.chmod(0o600)
-                    except OSError: pass
-                self.cfg.update(statuses=list(DEFAULTS["statuses"]),chances=list(DEFAULTS["chances"]),lists_version=2)
+            self.cfg.update({k:v for k,v in stored.items() if k in DEFAULTS})
+            self.cfg["shortcuts"]={k:self.cfg["shortcuts"].get(k,v) for k,v in DEFAULTS["shortcuts"].items()}
+            self.cfg["sort"]=[item for item in self.cfg["sort"] if item.get("key") in SORT_KEYS][:3] or list(DEFAULTS["sort"])
+        self.cfg["statuses"]=list(dict.fromkeys(merged_status(v) for v in self.cfg["statuses"]))
         if not self.cfg["secret"]:
             from secrets import token_hex
             self.cfg["secret"]=token_hex(32)
@@ -115,41 +122,55 @@ class Store:
         if p.exists() and not p.is_file(): raise Invalid("Database path must be a file.")
         c=sqlite3.connect(p, timeout=10)
         try:
-            existing={r[0] for r in c.execute("SELECT name FROM sqlite_master WHERE type='table'")}
-            if existing and not {"nodes","dependencies","week_items","trash_events"}.issubset(existing):
-                raise Invalid("The selected file is not a PanAgenda database.")
+            tables={r[0] for r in c.execute("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'")}
             version=c.execute("PRAGMA user_version").fetchone()[0]
-            if version not in (0,1,2): raise Invalid("Unsupported database version.")
-            if existing and version<2:
-                # A consistent SQLite backup, including the WAL, before migration.
-                backup=p.with_name(p.name+".v1-backup-"+datetime.now().strftime("%Y%m%d-%H%M%S")+"-"+uuid4().hex[:6]+".sqlite3")
-                bc=sqlite3.connect(backup)
-                try:c.backup(bc)
-                finally:bc.close()
-                try: backup.chmod(0o600)
-                except OSError: pass
+            if tables or version:
+                if version not in (4,SCHEMA_VERSION):
+                    raise Invalid("This database is not compatible with PanAgenda v3.2. Select a new, empty database file; the old database will not be changed.")
+                if not {"nodes","dependencies","week_items","trash_events","favorites","undo_log"}.issubset(tables):
+                    raise Invalid("The selected file is not a valid PanAgenda database.")
+                if version==4:
+                    # Additive migration from v3.0/v3.1: existing tables and Undo snapshots stay unchanged.
+                    c.executescript(f"BEGIN IMMEDIATE;\n{RELATIVE_SCHEMA}\nPRAGMA user_version={SCHEMA_VERSION};\nCOMMIT;")
+                elif "relatives" not in tables:
+                    raise Invalid("The selected file is missing the PanAgenda relatives table.")
+                self.merge_waiting_hold(c)
+                return
+            # Initialize new/empty files; only schema 4 supports the additive upgrade.
             c.execute("PRAGMA journal_mode=WAL")
-            c.executescript(SCHEMA)
-            c.execute("BEGIN IMMEDIATE")
-            try:
-                cols={r[1] for r in c.execute("PRAGMA table_info(nodes)")}
-                if "finished" not in cols:c.execute("ALTER TABLE nodes ADD COLUMN finished INTEGER NOT NULL DEFAULT 0 CHECK(finished IN (0,1))")
-                if "finished_at" not in cols:c.execute("ALTER TABLE nodes ADD COLUMN finished_at TEXT")
-                cols={r[1] for r in c.execute("PRAGMA table_info(week_items)")}
-                if "color" not in cols:c.execute("ALTER TABLE week_items ADD COLUMN color TEXT NOT NULL DEFAULT '#b8ded8'")
-                c.execute("CREATE INDEX IF NOT EXISTS idx_finished ON nodes(finished,deleted_at)")
-                if version<2:
-                    # New invariant: targets are purely hierarchical, not dependency endpoints.
-                    c.execute("DELETE FROM dependencies WHERE predecessor IN (SELECT id FROM nodes WHERE kind='target') OR successor IN (SELECT id FROM nodes WHERE kind='target')")
-                    for ev,edges in c.execute("SELECT id,edges FROM trash_events").fetchall():
-                        targets={r[0] for r in c.execute("SELECT id FROM nodes WHERE kind='target'")}
-                        valid=[e for e in json.loads(edges) if e["predecessor"] not in targets and e["successor"] not in targets]
-                        c.execute("UPDATE trash_events SET edges=? WHERE id=?",(json.dumps(valid),ev))
-                c.execute("PRAGMA user_version=2")
-                c.commit()
-            except:
-                c.rollback();raise
+            c.executescript(f"BEGIN IMMEDIATE;\n{SCHEMA}\nPRAGMA user_version={SCHEMA_VERSION};\nCOMMIT;")
         finally: c.close()
+    @staticmethod
+    def merge_waiting_hold(c):
+        """One targeted status vocabulary update, without changing DB structure."""
+        def criteria(raw):
+            q=json.loads(raw)
+            status=merged_status(q.get("status",""))
+            if status==q.get("status",""):return raw
+            q["status"]=status
+            return json.dumps(q,ensure_ascii=False)
+        # Normalize the entire persisted journal as well, so older Undo
+        # operations cannot resurrect obsolete statuses or fail validation.
+        with c:
+            c.execute("BEGIN IMMEDIATE")
+            c.execute("UPDATE nodes SET status='Waiting/Hold' WHERE status IN ('Waiting','Hold')")
+            for i,raw in c.execute("SELECT id,criteria FROM favorites").fetchall():
+                new=criteria(raw)
+                if new!=raw:c.execute("UPDATE favorites SET criteria=? WHERE id=?",(new,i))
+            for i,raw in c.execute("SELECT id,changes FROM undo_log").fetchall():
+                changes=json.loads(raw)
+                for table in ("nodes","favorites"):
+                    if table not in changes:continue
+                    for item in changes[table]:
+                        for side in ("old","new"):
+                            row=item[side]
+                            if row is not None:
+                                if table=="nodes":row["status"]=merged_status(row["status"])
+                                else:row["criteria"]=criteria(row["criteria"])
+                    changes[table]=[item for item in changes[table] if item["old"]!=item["new"]]
+                    if not changes[table]:del changes[table]
+                if not changes:c.execute("DELETE FROM undo_log WHERE id=?",(i,))
+                elif changes!=json.loads(raw):c.execute("UPDATE undo_log SET changes=? WHERE id=?",(json.dumps(changes,ensure_ascii=False),i))
     def save_config(self):
         temp=self.config_path.with_suffix(".tmp")
         temp.write_text(json.dumps(self.cfg,indent=2,ensure_ascii=False)+"\n",encoding="utf8")
@@ -157,7 +178,7 @@ class Store:
         except OSError: pass
         temp.replace(self.config_path)
     # A compact persistent journal: only changed rows are saved, not whole databases.
-    JOURNALED={"nodes":("id",),"dependencies":("predecessor","successor"),"trash_events":("id",),"week_items":("id",),"favorites":("id",)}
+    JOURNALED={"nodes":("id",),"dependencies":("predecessor","successor"),"relatives":("a","b"),"trash_events":("id",),"week_items":("id",),"favorites":("id",)}
     def snapshot(self,c):
         return {t:{tuple(r[k] for k in keys):r for r in rows(c,f"SELECT * FROM {t}")} for t,keys in self.JOURNALED.items()}
     def record_undo(self,c,before,label):
@@ -227,6 +248,7 @@ class Store:
             for key in ("statuses","chances"):
                 if key in d:
                     vals=list(dict.fromkeys(required(v,key,100) for v in d[key]))
+                    if key=="statuses":vals=list(dict.fromkeys(merged_status(v) for v in vals))
                     if not vals: raise Invalid(f"{key.capitalize()} must contain at least one value.")
                     new[key]=vals
             if "sort" in d:
@@ -251,6 +273,9 @@ class Store:
         with self.db() as c:
             n=rows(c,"SELECT * FROM nodes WHERE deleted_at IS NULL ORDER BY id")
             edges=rows(c,"SELECT * FROM dependencies ORDER BY predecessor,successor")
+            relatives=rows(c,"""SELECT r.a,r.b FROM relatives r
+                JOIN nodes a ON a.id=r.a JOIN nodes b ON b.id=r.b
+                WHERE a.deleted_at IS NULL AND b.deleted_at IS NULL ORDER BY r.a,r.b""")
             week=rows(c,"SELECT * FROM week_items WHERE deleted_at IS NULL ORDER BY weekday,start,id")
             config=self.public_config()
             favs=rows(c,"SELECT * FROM favorites ORDER BY name COLLATE NOCASE,id")
@@ -258,18 +283,18 @@ class Store:
             history=c.execute("SELECT id,label FROM undo_log ORDER BY id DESC LIMIT 1").fetchone()
             undo=dict(history) if history else None
         rollup(n)
-        return {"nodes":n,"edges":edges,"week":week,"config":config,"favorites":favs,"undo":undo}
+        return {"nodes":n,"edges":edges,"relatives":relatives,"week":week,"config":config,"favorites":favs,"undo":undo}
     def live(self,c,i):
         row=c.execute("SELECT * FROM nodes WHERE id=? AND deleted_at IS NULL",(i,)).fetchone()
         if row is None: raise Invalid("Node no longer exists or is in Trash.")
         return dict(row)
     def parent_ok(self,c,kind,p,node_id=None):
-        if kind=="target":
-            if p is not None: raise Invalid("Targets cannot have parents.")
+        if kind=="master":
+            if p is not None: raise Invalid("Master projects cannot have parents.")
             return
         if p is None: raise Invalid("Choose a parent.")
         parent=self.live(c,p)
-        if parent["kind"] not in (("target","project") if kind=="project" else ("project",)):
+        if kind!="project" or parent["kind"] not in ("master","project"):
             raise Invalid("Invalid parent type.")
         seen=set()
         while parent:
@@ -282,19 +307,19 @@ class Store:
         try: priority=int(d.get("priority",2))
         except (TypeError,ValueError): raise Invalid("Invalid priority.")
         if priority not in range(4): raise Invalid("Priority must be 0–3.")
-        status=required(d.get("status") or self.cfg["statuses"][0],"Status",100)
-        chance=string(d.get("chance"),100) if kind=="work" else ""
+        status=merged_status(required(d.get("status") or self.cfg["statuses"][0],"Status",100))
+        chance=string(d.get("chance"),100) if kind=="project" else ""
         old=self.live(c,i) if i else {}
         if status not in self.cfg["statuses"] and status!=old.get("status"): raise Invalid("Select a valid status.")
         if chance and chance not in self.cfg["chances"] and chance!=old.get("chance"): raise Invalid("Select a valid chance.")
-        finished=int(kind!="target" and bool(d.get("finished",old.get("finished",False))))
+        finished=int(kind!="master" and bool(d.get("finished",old.get("finished",False))))
         finished_at=(old.get("finished_at") or date.today().isoformat()) if finished else None
-        return (required(d.get("title"),"Title"),p,a,b,priority,status,chance,string(d.get("notes")),int(bool(d.get("active",old.get("active",True)))),finished,finished_at)
+        return (required(d.get("title"),"Title"),p,a,b,priority,status,chance,string(d.get("notes")),int(kind=="master" or bool(d.get("active",old.get("active",True)))),finished,finished_at)
     def edge_ok(self,c,a,b):
         if a==b: raise Invalid("A node cannot depend on itself.")
         ka,kb=self.live(c,a)["kind"],self.live(c,b)["kind"]
-        if "target" in (ka,kb):
-            raise Invalid("Targets cannot have predecessors or successors.")
+        if ka!="project" or kb!="project":
+            raise Invalid("Master projects cannot have predecessors or successors.")
         # Adding a→b is invalid if a is already reachable from b.
         q=[b]; seen=set()
         while q:
@@ -305,6 +330,30 @@ class Store:
     def add_edge(self,c,a,b):
         self.edge_ok(c,a,b)
         c.execute("INSERT OR IGNORE INTO dependencies VALUES (?,?)",(a,b))
+    def relative_ok(self,c,a,b):
+        if a==b: raise Invalid("A project cannot be relative to itself.")
+        if self.live(c,a)["kind"]!="project" or self.live(c,b)["kind"]!="project":
+            raise Invalid("Relative links are between Projects only.")
+    def add_relative(self,c,a,b):
+        self.relative_ok(c,a,b)
+        c.execute("INSERT OR IGNORE INTO relatives(a,b) VALUES (?,?)",tuple(sorted((a,b))))
+    def set_relatives(self,c,i,requested):
+        # A symmetric pair is stored once; either endpoint sees the same link.
+        if not isinstance(requested,list): raise Invalid("Select a list of relative projects.")
+        desired=set(idval(x) for x in requested)
+        for j in desired:self.relative_ok(c,i,j)
+        # Ignore links to Trash while editing; they become visible again on restore.
+        current={r[0] for r in c.execute("""SELECT CASE WHEN r.a=? THEN r.b ELSE r.a END
+             FROM relatives r JOIN nodes n ON n.id=CASE WHEN r.a=? THEN r.b ELSE r.a END
+             WHERE (r.a=? OR r.b=?) AND n.deleted_at IS NULL""",(i,i,i,i))}
+        for j in current-desired:
+            c.execute("DELETE FROM relatives WHERE a=? AND b=?",tuple(sorted((i,j))))
+        for j in desired-current:self.add_relative(c,i,j)
+    def remove_relative(self,a,b):
+        a,b=idval(a),idval(b)
+        with self.db(True,"Remove relative link") as c:
+            self.relative_ok(c,a,b)
+            c.execute("DELETE FROM relatives WHERE a=? AND b=?",tuple(sorted((a,b))))
     def save_node(self,d,i=None):
         with self.db(True,"Edit node" if i else "Create node") as c:
             kind=self.live(c,i)["kind"] if i else d.get("kind")
@@ -322,6 +371,7 @@ class Store:
                 if succs is not None: c.execute("DELETE FROM dependencies WHERE predecessor=?",(i,))
                 for a in (preds or []): self.add_edge(c,idval(a),i)
                 for b in (succs or []): self.add_edge(c,i,idval(b))
+            if "relatives" in d:self.set_relatives(c,i,d["relatives"])
             if d.get("finish_descendants") and kind=="project" and vals[-2]:
                 # Explicitly confirmed project completion; keep prior completion dates.
                 c.execute("""WITH RECURSIVE descendants(id) AS (
@@ -424,6 +474,7 @@ class Store:
     def empty_trash(self):
         with self.db(True) as c:
             c.execute("UPDATE nodes SET parent_id=NULL WHERE deleted_at IS NOT NULL")
+            c.execute("DELETE FROM relatives WHERE a IN (SELECT id FROM nodes WHERE deleted_at IS NOT NULL) OR b IN (SELECT id FROM nodes WHERE deleted_at IS NOT NULL)")
             c.execute("DELETE FROM nodes WHERE deleted_at IS NOT NULL")
             c.execute("DELETE FROM week_items WHERE deleted_at IS NOT NULL")
             c.execute("DELETE FROM trash_events")
@@ -468,6 +519,7 @@ class Store:
         if not isinstance(changes,dict) or not changes:raise Invalid("Choose at least one change.")
         allowed={"status","priority","chance","active","finished","initiate","deadline"}
         if set(changes)-allowed:raise Invalid("Unsupported mass change.")
+        if "status" in changes:changes["status"]=merged_status(changes["status"])
         if "status" in changes and changes["status"] not in self.cfg["statuses"]:raise Invalid("Select a valid status.")
         if "chance" in changes and changes["chance"] and changes["chance"] not in self.cfg["chances"]:raise Invalid("Select a valid chance.")
         if "priority" in changes:
@@ -482,7 +534,7 @@ class Store:
         with self.db(True,"Mass changes") as c:
             for i in ids:
                 n=self.live(c,i)
-                updates={k:v for k,v in changes.items() if not(k=="chance" and n["kind"]!="work") and not(k=="finished" and n["kind"]=="target")}
+                updates={k:v for k,v in changes.items() if not(k=="chance" and n["kind"]!="project") and not(k in ("active","finished") and n["kind"]=="master")}
                 if len(updates)<len(changes):skipped+=1
                 check_dates({**n,**updates})
                 if "finished" in updates:
@@ -500,7 +552,8 @@ class Store:
         criteria=d.get("criteria")
         if not isinstance(criteria,dict):raise Invalid("Missing search criteria.")
         clean={k:string(criteria.get(k),300) for k in ("term","from","to","status","kind","active","priority","chance","finished","mode")}
-        if clean["kind"] not in ("",*TYPES) or clean["active"] not in ("global","active","inactive","all") or clean["finished"] not in ("global","regular","finished","all") or clean["priority"] not in ("","0","1","2","3") or clean["mode"] not in ("tree","works"):raise Invalid("Invalid search criteria.")
+        clean["status"]=merged_status(clean["status"])
+        if clean["kind"] not in ("",*TYPES) or clean["active"] not in ("global","active","inactive","all") or clean["finished"] not in ("global","regular","finished","all") or clean["priority"] not in ("","0","1","2","3") or clean["mode"] not in ("tree","projects"):raise Invalid("Invalid search criteria.")
         for k in ("from","to"):clean[k]=as_date(clean[k]) or ""
         if clean["from"] and clean["to"] and clean["from"]>clean["to"]:raise Invalid("From cannot be after To.")
         with self.db(True,"Edit search favorite" if i else "Save search favorite") as c:
@@ -519,18 +572,27 @@ class Store:
 def rollup(nodes):
     children={}
     for n in nodes: children.setdefault(n["parent_id"],[]).append(n)
-    def visit(n,ancestor_active=True):
-        n["effective_active"]=bool(n["active"] and ancestor_active)
+    # Iterative postorder supports arbitrary hierarchy depth without recursion limits.
+    stack=[(n,True,False) for n in reversed(children.get(None,[]))]
+    while stack:
+        n,ancestor_active,visited=stack.pop()
         kids=children.get(n["id"],[])
-        for k in kids: visit(k,n["effective_active"])
-        starts=[k["effective_start"] for k in kids if k["effective_start"]]
-        ends=[k["effective_end"] for k in kids if k["effective_end"]]
-        n["actual_start"]=min(starts) if starts else (n["initiate"] if n["kind"]=="work" else None)
-        n["actual_end"]=max(ends) if ends else (n["deadline"] if n["kind"]=="work" else None)
+        if not visited:
+            n["effective_active"]=bool(n["kind"]=="master" or (n["active"] and ancestor_active))
+            stack.append((n,ancestor_active,True))
+            stack.extend((k,n["effective_active"],False) for k in reversed(kids))
+            continue
+        if not kids and n["kind"]=="project":
+            n["actual_start"],n["actual_end"]=n["initiate"],n["deadline"]
+        else:
+            starts=[k["actual_start"] for k in kids if k["actual_start"]]
+            ends=[k["actual_end"] for k in kids if k["actual_end"]]
+            n["actual_start"]=min(starts) if starts else None
+            n["actual_end"]=max(ends) if ends else None
+        # Internal display/search fallback only. Never feed these values back
+        # into the child-derived timing calculations.
         n["effective_start"]=n["actual_start"] or n["initiate"]
         n["effective_end"]=n["actual_end"] or n["deadline"]
-        # Do not draw a reversed range if only one endpoint was supplied.
         if n["effective_start"] and n["effective_end"] and n["effective_start"]>n["effective_end"]:
             n["effective_start"]=n["actual_start"] or n["actual_end"]
             n["effective_end"]=n["actual_end"] or n["actual_start"]
-    for n in children.get(None,[]):visit(n)
